@@ -179,6 +179,7 @@ def is_capacity_error(err):
 
 
 def find_existing_instance(compute):
+    """Return a matching instance unless it has been terminated."""
     instances = oci.pagination.list_call_get_all_results(
         compute.list_instances, compartment_id=COMPARTMENT, display_name=DISPLAY_NAME
     ).data
@@ -257,6 +258,7 @@ def public_ip_of(compute, network, instance_id):
 
 
 def wait_until_running(compute, instance_id, timeout=600):
+    """Wait for RUNNING; return the last observed state if the timeout expires."""
     end = time.time() + timeout
     state = None
     while time.time() < end:
@@ -277,9 +279,29 @@ def run():
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
+    existing = find_existing_instance(compute)
+    if existing:
+        existing_state = existing.lifecycle_state
+
+        if existing_state == "RUNNING":
+            log("A matching instance is already RUNNING. Nothing to do.")
+            set_github_output("done", "true")
+            return
+
+        if existing_state == "STOPPED":
+            log("A matching instance exists but is STOPPED. No duplicate will be created; manual action is required.")
+            return
+
+        log(f"A matching instance already exists in state {existing_state}. Waiting for RUNNING...")
+        existing_state = wait_until_running(compute, existing.id)
+
+        if existing_state == "RUNNING":
+            log("The existing instance is now RUNNING.")
+            set_github_output("done", "true")
+        elif existing_state in ("TERMINATED", "TERMINATING"):
+            log(f"The existing instance changed to {existing_state}. A later run can retry.")
+        else:
+            log(f"The existing instance is still not ready (last state: {existing_state}). A later scheduled run will check again.")
         return
 
     ad = pick_availability_domain(identity)
@@ -324,14 +346,14 @@ def run():
                     log(f"#{attempt} rate limited (429) - backing off")
                     wait = RETRY_INTERVAL * 3
                     break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
+                if err.code == "LimitExceeded" or "service limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
                     log(f"#{attempt} {size}: service limit exceeded")
                     limit_hits += 1
                     if limit_hits == len(SHAPE_CONFIGS):
                         send_email(
                             "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
+                            f"Every size was refused with a service-limit error:\n{err.message}\n\n"
                             "You probably already use your free A1 quota on another instance.",
                         )
                         set_github_output("done", "true")
@@ -342,14 +364,19 @@ def run():
             mask(inst.id)
             log(f"Launch accepted with {size}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
+
             if state in ("TERMINATED", "TERMINATING"):
                 log(f"Instance went to {state} (capacity reclaimed). Retrying.")
                 continue
 
+            if state != "RUNNING":
+                log(f"Instance is not ready yet (last state: {state}). No success email sent; a later scheduled run will check again.")
+                return
+
             ip = public_ip_of(compute, network, inst.id)
             mask(ip)
             ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
+            log("SUCCESS: instance is RUNNING. Details sent by email (not logged).")
             send_email(
                 "OCI instance created",
                 f"Your Oracle Cloud instance is ready.\n\n"
