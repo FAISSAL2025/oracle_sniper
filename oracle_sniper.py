@@ -74,12 +74,13 @@ def create_clients():
 
     passphrase = env("OCI_KEY_PASSPHRASE")
 
-    config = {
-        "user": user,
-        "tenancy": tenancy,
-        "fingerprint": fingerprint,
-        "region": env("OCI_REGION", REGION),
-    }
+  config = {
+    "user": user,
+    "tenancy": tenancy,
+    "fingerprint": fingerprint,
+    "region": env("OCI_REGION", REGION),
+    "key_content": key_content,
+}
 
     signer = oci.signer.Signer(
         tenancy=tenancy,
