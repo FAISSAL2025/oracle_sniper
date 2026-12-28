@@ -2,15 +2,14 @@
 import os
 import sys
 import time
-import traceback
-
 import oci
-from oci.exceptions import ServiceError
 
 
 # ============================================================
-# FIXED CONFIGURATION — ORACLE ALWAYS FREE A1
+# CONFIGURATION
 # ============================================================
+
+REGION = "eu-frankfurt-1"
 
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS = 2
@@ -22,11 +21,10 @@ BOOT_VOLUME_GB = 100
 OS_NAME = "Canonical Ubuntu"
 OS_VERSION = "24.04"
 
-DEFAULT_REGION = "eu-frankfurt-1"
-
+RUN_MINUTES = 25
 RETRY_INTERVAL = 60
 RATE_LIMIT_WAIT = 180
-RUN_MINUTES = 25
+INSTANCE_WAIT_SECONDS = 20 * 60
 
 NO_RETRY = oci.retry.NoneRetryStrategy()
 
@@ -66,26 +64,27 @@ def create_clients():
 
     tenancy = env("OCI_TENANCY_OCID", required=True)
 
-    config = {
-        "user": env("OCI_USER_OCID", required=True),
-        "tenancy": tenancy,
-        "fingerprint": env("OCI_FINGERPRINT", required=True),
-        "key_content": env("OCI_PRIVATE_KEY", required=True),
-        "region": env("OCI_REGION", DEFAULT_REGION),
-    }
+    user = env("OCI_USER_OCID", required=True)
+    fingerprint = env("OCI_FINGERPRINT", required=True)
+
+    key_content = env("OCI_PRIVATE_KEY", required=True)
+    key_content = key_content.replace("\\n", "\n")
 
     passphrase = env("OCI_KEY_PASSPHRASE")
 
-    if passphrase:
-        config["pass_phrase"] = passphrase
-
-    oci.config.validate_config(config)
+    config = {
+        "user": user,
+        "tenancy": tenancy,
+        "fingerprint": fingerprint,
+        "region": env("OCI_REGION", REGION),
+    }
 
     signer = oci.signer.Signer(
         tenancy=tenancy,
-        user=config["user"],
-        fingerprint=config["fingerprint"],
-        private_key_content=config["key_content"],
+        user=user,
+        fingerprint=fingerprint,
+        private_key_file_location=None,
+        private_key_content=key_content,
         pass_phrase=passphrase,
     )
 
@@ -107,135 +106,133 @@ def create_clients():
         retry_strategy=NO_RETRY,
     )
 
-    return tenancy, identity, compute, network
+    return identity, compute, network
 
 
 # ============================================================
-# DISCOVER AVAILABILITY DOMAIN
+# AVAILABILITY DOMAIN
 # ============================================================
 
-def get_availability_domain(identity, tenancy):
+def get_availability_domain(identity, compartment_id):
 
-    domains = identity.list_availability_domains(
-        compartment_id=tenancy
-    ).data
+    response = identity.list_availability_domains(
+        compartment_id=compartment_id
+    )
 
-    if not domains:
+    if not response.data:
         raise RuntimeError("No availability domain found.")
 
-    print(f"Availability Domain: {domains[0].name}")
+    domain = response.data[0].name
 
-    return domains[0].name
+    print(f"Availability Domain: {domain}")
+
+    return domain
 
 
 # ============================================================
-# FIND PUBLIC SUBNET
+# PUBLIC SUBNET
 # ============================================================
 
-def get_public_subnet(network, compartment):
+def get_public_subnet(network, compartment_id):
 
-    subnets = oci.pagination.list_call_get_all_results(
+    response = oci.pagination.list_call_get_all_results(
         network.list_subnets,
-        compartment_id=compartment,
-    ).data
+        compartment_id=compartment_id,
+    )
 
     public_subnets = [
-        subnet for subnet in subnets
+        subnet
+        for subnet in response.data
         if subnet.lifecycle_state == "AVAILABLE"
-        and subnet.prohibit_public_ip_on_vnic is False
+        and not subnet.prohibit_public_ip_on_vnic
     ]
 
     if not public_subnets:
         raise RuntimeError(
-            "No available public subnet found. "
-            "Check the VCN and public subnet in Oracle Cloud."
+            "No available public subnet found in the compartment."
         )
 
     subnet = public_subnets[0]
 
-    print(f"Public subnet found: {subnet.display_name}")
-    print(f"Subnet OCID: {subnet.id}")
+    print(f"Public subnet found: {subnet.id}")
+    print(f"Subnet name: {subnet.display_name}")
 
     return subnet.id
 
 
 # ============================================================
-# FIND UBUNTU 24.04 IMAGE
+# UBUNTU IMAGE
 # ============================================================
 
-def get_ubuntu_image(compute, compartment):
+def get_ubuntu_image(compute, compartment_id):
 
-    images = oci.pagination.list_call_get_all_results(
+    response = oci.pagination.list_call_get_all_results(
         compute.list_images,
-        compartment_id=compartment,
+        compartment_id=compartment_id,
         operating_system=OS_NAME,
         operating_system_version=OS_VERSION,
         shape=SHAPE,
         sort_by="TIMECREATED",
         sort_order="DESC",
-    ).data
+    )
 
-    available = [
-        image for image in images
+    images = [
+        image
+        for image in response.data
         if image.lifecycle_state == "AVAILABLE"
     ]
 
-    if not available:
+    if not images:
         raise RuntimeError(
             "No compatible Ubuntu 24.04 image found for A1 Flex."
         )
 
-    image = available[0]
+    image = images[0]
 
-    print(f"Ubuntu image: {image.display_name}")
-    print(f"Image OCID: {image.id}")
+    print(f"Ubuntu image found: {image.id}")
+    print(f"Image name: {image.display_name}")
 
     return image.id
 
 
 # ============================================================
-# CHECK EXISTING INSTANCE
+# EXISTING INSTANCE CHECK
 # ============================================================
 
-def find_existing_instance(compute, compartment):
+def find_existing_instance(compute, compartment_id):
 
-    instances = oci.pagination.list_call_get_all_results(
+    response = oci.pagination.list_call_get_all_results(
         compute.list_instances,
-        compartment_id=compartment,
-        display_name=DISPLAY_NAME,
-    ).data
-
-    active_states = (
-        "PROVISIONING",
-        "STARTING",
-        "RUNNING",
-        "STOPPING",
-        "STOPPED",
+        compartment_id=compartment_id,
     )
 
-    for instance in instances:
+    for instance in response.data:
 
-        if instance.lifecycle_state not in active_states:
+        if instance.display_name != DISPLAY_NAME:
             continue
 
-        print(f"Existing instance found: {instance.id}")
-        print(f"State: {instance.lifecycle_state}")
+        if instance.lifecycle_state == "TERMINATED":
+            continue
 
-        config = instance.shape_config
+        shape_config = instance.shape_config
 
-        correct = (
+        correct_shape = (
             instance.shape == SHAPE
-            and config is not None
-            and config.ocpus == OCPUS
-            and config.memory_in_gbs == MEMORY_GB
+            and shape_config is not None
+            and shape_config.ocpus == OCPUS
+            and shape_config.memory_in_gbs == MEMORY_GB
         )
 
-        if not correct:
+        if not correct_shape:
             raise RuntimeError(
                 "An instance with the target name already exists "
-                "but its specifications are not 2 OCPU / 12 GB. "
-                "Check it manually in Oracle Cloud before continuing."
+                "but has different specifications. "
+                "No new instance will be created."
             )
+
+        print("Matching instance already exists.")
+        print(f"Instance ID: {instance.id}")
+        print(f"Instance state: {instance.lifecycle_state}")
 
         return instance
 
@@ -243,64 +240,74 @@ def find_existing_instance(compute, compartment):
 
 
 # ============================================================
-# LAUNCH INSTANCE
+# INSTANCE LAUNCH
 # ============================================================
 
 def launch_instance(
     compute,
-    compartment,
+    compartment_id,
     availability_domain,
     subnet_id,
     image_id,
     ssh_public_key,
 ):
 
-    details = oci.core.models.LaunchInstanceDetails(
-
-        availability_domain=availability_domain,
-
-        compartment_id=compartment,
-
-        display_name=DISPLAY_NAME,
-
-        shape=SHAPE,
-
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-            ocpus=OCPUS,
-            memory_in_gbs=MEMORY_GB,
-        ),
-
-        source_details=oci.core.models.InstanceSourceViaImageDetails(
-            source_type="image",
+    source_details = (
+        oci.core.models.InstanceSourceViaImageDetails(
             image_id=image_id,
             boot_volume_size_in_gbs=BOOT_VOLUME_GB,
-        ),
+        )
+    )
 
-        create_vnic_details=oci.core.models.CreateVnicDetails(
+    vnic_details = (
+        oci.core.models.CreateVnicDetails(
             subnet_id=subnet_id,
             assign_public_ip=True,
-        ),
+        )
+    )
 
+    shape_config = (
+        oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=OCPUS,
+            memory_in_gbs=MEMORY_GB,
+        )
+    )
+
+    details = oci.core.models.LaunchInstanceDetails(
+        compartment_id=compartment_id,
+        availability_domain=availability_domain,
+        display_name=DISPLAY_NAME,
+        shape=SHAPE,
+        shape_config=shape_config,
+        source_details=source_details,
+        create_vnic_details=vnic_details,
         metadata={
             "ssh_authorized_keys": ssh_public_key,
         },
     )
 
-    response = compute.launch_instance(
-        details,
-        retry_strategy=NO_RETRY,
-    )
+    response = compute.launch_instance(details)
 
-    return response.data
+    instance = response.data
+
+    print("\nInstance launch request accepted.")
+    print(f"Instance ID: {instance.id}")
+    print(f"Instance state: {instance.lifecycle_state}")
+
+    return instance
 
 
 # ============================================================
 # WAIT FOR INSTANCE
 # ============================================================
 
-def wait_until_running(compute, instance_id, deadline):
+def wait_until_running(compute, instance_id):
 
-    while time.time() < deadline:
+    print("\nWaiting for instance to become RUNNING...")
+
+    started = time.monotonic()
+
+    while time.monotonic() - started < INSTANCE_WAIT_SECONDS:
 
         instance = compute.get_instance(instance_id).data
 
@@ -309,8 +316,8 @@ def wait_until_running(compute, instance_id, deadline):
         print(f"Instance state: {state}")
 
         if state == "RUNNING":
-            print("\nSUCCESS: Instance is RUNNING.")
-            print(f"Instance OCID: {instance.id}")
+            print("\nInstance is RUNNING.")
+            github_output("done", "true")
             return True
 
         if state in ("TERMINATED", "TERMINATING"):
@@ -318,7 +325,10 @@ def wait_until_running(compute, instance_id, deadline):
                 f"Instance entered unexpected state: {state}"
             )
 
-        time.sleep(20)
+        time.sleep(15)
+
+    print("Instance is not RUNNING yet.")
+    github_output("done", "false")
 
     return False
 
@@ -331,15 +341,24 @@ def is_capacity_error(error):
 
     message = str(error).lower()
 
-    phrases = (
+    capacity_terms = (
         "out of host capacity",
-        "out of capacity",
-        "capacity is unavailable",
-        "insufficient capacity",
-        "host capacity",
+        "capacity",
+        "too many requests",
+        "limit exceeded",
+        "service limit",
     )
 
-    return any(phrase in message for phrase in phrases)
+    if isinstance(error, oci.exceptions.ServiceError):
+
+        if error.status == 429:
+            return True
+
+        if error.status in (500, 503):
+            if any(term in message for term in capacity_terms):
+                return True
+
+    return any(term in message for term in capacity_terms)
 
 
 # ============================================================
@@ -348,138 +367,126 @@ def is_capacity_error(error):
 
 def main():
 
-    print("=" * 55)
-    print("ORACLE A1 ALWAYS FREE — 2 OCPU / 12 GB")
-    print("=" * 55)
+    print("=" * 60)
+    print("OCI ALWAYS FREE A1 SNIPER")
+    print("=" * 60)
 
-    github_output("done", "false")
+    print(f"Region: {REGION}")
+    print(f"Shape: {SHAPE}")
+    print(f"OCPUs: {OCPUS}")
+    print(f"Memory: {MEMORY_GB} GB")
+    print(f"Boot volume: {BOOT_VOLUME_GB} GB")
 
-    tenancy, identity, compute, network = create_clients()
-
-    compartment = env(
+    compartment_id = env(
         "OCI_COMPARTMENT_OCID",
-        tenancy,
+        required=True,
     )
 
     ssh_public_key = env(
         "SSH_PUBLIC_KEY",
         required=True,
-    ).strip()
-
-    if not ssh_public_key.startswith(("ssh-", "ecdsa-")):
-        raise RuntimeError(
-            "SSH_PUBLIC_KEY must contain the public key, not the PEM private key."
-        )
-
-    availability_domain = get_availability_domain(
-        identity,
-        tenancy,
     )
 
-    subnet_id = env("OCI_SUBNET_OCID")
+    identity, compute, network = create_clients()
 
-    if not subnet_id:
-        subnet_id = get_public_subnet(
-            network,
-            compartment,
-        )
-
-    image_id = env("OCI_IMAGE_OCID")
-
-    if not image_id:
-        image_id = get_ubuntu_image(
-            compute,
-            compartment,
-        )
+    print("\nOCI authentication successful.")
 
     existing = find_existing_instance(
         compute,
-        compartment,
+        compartment_id,
     )
 
     if existing:
 
         if existing.lifecycle_state == "RUNNING":
-            print("Correct instance is already RUNNING.")
             github_output("done", "true")
+            print("Target instance is already running.")
             return
 
-        if existing.lifecycle_state == "STOPPED":
-            raise RuntimeError(
-                "Correct instance exists but is STOPPED. "
-                "Start it manually in Oracle Cloud."
-            )
-
-        deadline = time.time() + RUN_MINUTES * 60
-
-        if wait_until_running(
-            compute,
-            existing.id,
-            deadline,
+        if existing.lifecycle_state in (
+            "PROVISIONING",
+            "STARTING",
         ):
-            github_output("done", "true")
+            wait_until_running(compute, existing.id)
             return
 
-        print("Instance is still provisioning. Try again later.")
-        return
+        raise RuntimeError(
+            "A matching instance already exists but is not running. "
+            f"Current state: {existing.lifecycle_state}"
+        )
 
-    deadline = time.time() + RUN_MINUTES * 60
+    availability_domain = get_availability_domain(
+        identity,
+        compartment_id,
+    )
 
-    while time.time() < deadline:
+    subnet_id = get_public_subnet(
+        network,
+        compartment_id,
+    )
 
-        print("\nAttempting to launch A1 Flex...")
-        print("Configuration: 2 OCPU / 12 GB RAM")
+    image_id = get_ubuntu_image(
+        compute,
+        compartment_id,
+    )
+
+    print("\nAll launch requirements are ready.")
+
+    started = time.monotonic()
+
+    while time.monotonic() - started < RUN_MINUTES * 60:
 
         try:
 
+            print("\nAttempting to launch A1 Flex instance...")
+
             instance = launch_instance(
                 compute,
-                compartment,
+                compartment_id,
                 availability_domain,
                 subnet_id,
                 image_id,
                 ssh_public_key,
             )
 
-            print(f"Launch accepted: {instance.id}")
-
-            if wait_until_running(
+            wait_until_running(
                 compute,
                 instance.id,
-                deadline,
-            ):
-                github_output("done", "true")
-                return
+            )
 
-            print("Instance is still provisioning.")
             return
 
-        except ServiceError as error:
-
-            if error.status == 429:
-
-                print(
-                    f"Rate limited (429). "
-                    f"Waiting {RATE_LIMIT_WAIT} seconds."
-                )
-
-                time.sleep(RATE_LIMIT_WAIT)
-                continue
+        except oci.exceptions.ServiceError as error:
 
             if is_capacity_error(error):
 
-                print(
-                    f"A1 capacity unavailable. "
-                    f"Waiting {RETRY_INTERVAL} seconds."
+                wait_time = (
+                    RATE_LIMIT_WAIT
+                    if error.status == 429
+                    else RETRY_INTERVAL
                 )
 
-                time.sleep(RETRY_INTERVAL)
+                print("\nOracle capacity is unavailable.")
+                print(f"Oracle response: {error.message}")
+                print(f"Retrying in {wait_time} seconds...")
+
+                remaining = (
+                    RUN_MINUTES * 60
+                    - (time.monotonic() - started)
+                )
+
+                if remaining <= 0:
+                    break
+
+                time.sleep(min(wait_time, remaining))
                 continue
 
             raise
 
-    print("\nTime limit reached. No successful launch yet.")
     github_output("done", "false")
+
+    print("\nRetry period finished.")
+    print("No instance was created. The next scheduled run can retry.")
 
 
 if __name__ == "__main__":
@@ -488,7 +495,4 @@ if __name__ == "__main__":
         main()
 
     except Exception as error:
-        print(f"\nFAILED: {error}")
-        traceback.print_exc()
-        github_output("done", "false")
-        sys.exit(1)
+        stop(str(error))
