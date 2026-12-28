@@ -21,7 +21,10 @@ BOOT_VOLUME_GB = 100
 OS_NAME = "Canonical Ubuntu"
 OS_VERSION = "24.04"
 
-RUN_MINUTES = 25
+# Workflow runs every 15 minutes.
+# Keep this below 15 minutes to reduce overlapping runs.
+RUN_MINUTES = 12
+
 RETRY_INTERVAL = 60
 RATE_LIMIT_WAIT = 180
 INSTANCE_WAIT_SECONDS = 20 * 60
@@ -63,7 +66,6 @@ def stop(message):
 def create_clients():
 
     tenancy = env("OCI_TENANCY_OCID", required=True)
-
     user = env("OCI_USER_OCID", required=True)
     fingerprint = env("OCI_FINGERPRINT", required=True)
 
@@ -130,8 +132,35 @@ def get_availability_domain(identity, compartment_id):
 
 
 # ============================================================
-# PUBLIC SUBNET
+# PUBLIC SUBNET WITH INTERNET ROUTE
 # ============================================================
+
+def has_internet_route(network, subnet):
+
+    route_table = network.get_route_table(
+        subnet.route_table_id
+    ).data
+
+    for rule in route_table.route_rules:
+
+        if (
+            rule.destination == "0.0.0.0/0"
+            and rule.destination_type == "CIDR_BLOCK"
+            and rule.network_entity_id
+        ):
+            try:
+                gateway = network.get_internet_gateway(
+                    rule.network_entity_id
+                ).data
+
+                if gateway.is_enabled:
+                    return True
+
+            except oci.exceptions.ServiceError:
+                continue
+
+    return False
+
 
 def get_public_subnet(network, compartment_id):
 
@@ -140,24 +169,25 @@ def get_public_subnet(network, compartment_id):
         compartment_id=compartment_id,
     )
 
-    public_subnets = [
+    candidates = [
         subnet
         for subnet in response.data
         if subnet.lifecycle_state == "AVAILABLE"
         and not subnet.prohibit_public_ip_on_vnic
     ]
 
-    if not public_subnets:
-        raise RuntimeError(
-            "No available public subnet found in the compartment."
-        )
+    for subnet in candidates:
 
-    subnet = public_subnets[0]
+        if has_internet_route(network, subnet):
 
-    print(f"Public subnet found: {subnet.id}")
-    print(f"Subnet name: {subnet.display_name}")
+            print(f"Public subnet found: {subnet.id}")
+            print(f"Subnet name: {subnet.display_name}")
 
-    return subnet.id
+            return subnet.id
+
+    raise RuntimeError(
+        "No available public subnet with an enabled Internet Gateway route was found."
+    )
 
 
 # ============================================================
@@ -310,7 +340,6 @@ def wait_until_running(compute, instance_id):
     while time.monotonic() - started < INSTANCE_WAIT_SECONDS:
 
         instance = compute.get_instance(instance_id).data
-
         state = instance.lifecycle_state
 
         print(f"Instance state: {state}")
@@ -341,24 +370,23 @@ def is_capacity_error(error):
 
     message = str(error).lower()
 
+    if not isinstance(error, oci.exceptions.ServiceError):
+        return False
+
+    if error.status == 429:
+        return True
+
     capacity_terms = (
         "out of host capacity",
         "capacity",
-        "too many requests",
         "limit exceeded",
         "service limit",
     )
 
-    if isinstance(error, oci.exceptions.ServiceError):
+    if error.status in (409, 500, 503):
+        return any(term in message for term in capacity_terms)
 
-        if error.status == 429:
-            return True
-
-        if error.status in (500, 503):
-            if any(term in message for term in capacity_terms):
-                return True
-
-    return any(term in message for term in capacity_terms)
+    return False
 
 
 # ============================================================
@@ -391,6 +419,7 @@ def main():
 
     print("\nOCI authentication successful.")
 
+    # Check for an existing instance before attempting a launch.
     existing = find_existing_instance(
         compute,
         compartment_id,
@@ -436,9 +465,12 @@ def main():
 
     while time.monotonic() - started < RUN_MINUTES * 60:
 
-        try:
+        print("\nAttempting to launch A1 Flex instance...")
 
-            print("\nAttempting to launch A1 Flex instance...")
+        # Retry only the launch request.
+        # Never retry launching after a request has been accepted.
+
+        try:
 
             instance = launch_instance(
                 compute,
@@ -449,45 +481,46 @@ def main():
                 ssh_public_key,
             )
 
-            wait_until_running(
-                compute,
-                instance.id,
-            )
-
-            return
-
         except oci.exceptions.ServiceError as error:
 
-            if is_capacity_error(error):
+            if not is_capacity_error(error):
+                raise
 
-                wait_time = (
-                    RATE_LIMIT_WAIT
-                    if error.status == 429
-                    else RETRY_INTERVAL
-                )
+            wait_time = (
+                RATE_LIMIT_WAIT
+                if error.status == 429
+                else RETRY_INTERVAL
+            )
 
-                print("\nOracle capacity is unavailable.")
-                print(f"Oracle response: {error.message}")
-                print(f"Retrying in {wait_time} seconds...")
+            print("\nOracle capacity is unavailable.")
+            print(f"Oracle response: {error.message}")
+            print(f"Retrying in {wait_time} seconds...")
 
-                remaining = (
-                    RUN_MINUTES * 60
-                    - (time.monotonic() - started)
-                )
+            remaining = (
+                RUN_MINUTES * 60
+                - (time.monotonic() - started)
+            )
 
-                if remaining <= 0:
-                    break
+            if remaining <= 0:
+                break
 
-                time.sleep(min(wait_time, remaining))
-                continue
+            time.sleep(min(wait_time, remaining))
+            continue
 
-            raise
+        # Launch was accepted. From this point onward,
+        # do not send another launch request.
+        wait_until_running(compute, instance.id)
+        return
 
     github_output("done", "false")
 
     print("\nRetry period finished.")
     print("No instance was created. The next scheduled run can retry.")
 
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
 
