@@ -1,13 +1,12 @@
+
 """
 OCI Always Free A1 "sniper".
 
-Keeps trying to launch a VM.Standard.A1.Flex instance until Oracle has capacity.
-Designed to run from GitHub Actions on a cron, but works the same on any Linux box.
+Keeps trying to launch one VM.Standard.A1.Flex instance
+with exactly 2 OCPU and 12 GB RAM until Oracle has capacity.
 
-SAFE FOR PUBLIC REPOS: GitHub Actions logs of a public repo are public, so this
-script never prints OCIDs, IPs, emails or names of your resources.
-
-All configuration comes from environment variables (see README.md).
+Designed for GitHub Actions.
+Safe for public repositories: sensitive information is redacted.
 """
 
 import os
@@ -20,7 +19,7 @@ import oci
 IN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 
 # --------------------------------------------------------------------------- #
-# Redaction - nothing identifying may reach the (public) log
+# Redaction
 # --------------------------------------------------------------------------- #
 
 _REDACT_PATTERNS = [
@@ -42,7 +41,6 @@ def redact(text):
 
 
 def mask(value):
-    """Ask GitHub to mask a value discovered at runtime."""
     if IN_GITHUB and value:
         print(f"::add-mask::{value}", flush=True)
 
@@ -57,12 +55,11 @@ def fail(msg):
 
 
 def describe_error(err):
-    """Short, safe description of an OCI ServiceError."""
     return redact(f"HTTP {err.status} {err.code}: {err.message}")
 
 
 # --------------------------------------------------------------------------- #
-# Config
+# Configuration
 # --------------------------------------------------------------------------- #
 
 
@@ -75,23 +72,6 @@ def env(name, default=None, required=False):
     return value
 
 
-def parse_shapes(raw):
-    """'2:12,1:6' -> [(2.0, 12.0), (1.0, 6.0)]"""
-    shapes = []
-    try:
-        for part in raw.split(","):
-            if part.strip():
-                ocpus, mem = part.strip().split(":")
-                shapes.append((float(ocpus), float(mem)))
-    except ValueError:
-        fail("SHAPE_CONFIGS must look like '2:12,1:6'")
-
-    if not shapes:
-        fail("SHAPE_CONFIGS is empty")
-
-    return shapes
-
-
 TENANCY = env("OCI_TENANCY_OCID", required=True)
 
 OCI_CONFIG = {
@@ -99,7 +79,7 @@ OCI_CONFIG = {
     "tenancy": TENANCY,
     "fingerprint": env("OCI_FINGERPRINT", required=True),
     "key_content": env("OCI_PRIVATE_KEY", required=True),
-    "region": env("OCI_REGION", "ap-mumbai-1"),
+    "region": env("OCI_REGION", "eu-frankfurt-1"),
 }
 
 if env("OCI_KEY_PASSPHRASE"):
@@ -108,10 +88,11 @@ if env("OCI_KEY_PASSPHRASE"):
 COMPARTMENT = env("OCI_COMPARTMENT_OCID", TENANCY)
 SSH_PUBLIC_KEY = env("SSH_PUBLIC_KEY", required=True)
 
-if "PRIVATE KEY" in SSH_PUBLIC_KEY or not SSH_PUBLIC_KEY.startswith(("ssh-", "ecdsa-")):
+if "PRIVATE KEY" in SSH_PUBLIC_KEY or not SSH_PUBLIC_KEY.startswith(
+    ("ssh-", "ecdsa-")
+):
     fail(
-        "SSH_PUBLIC_KEY must be the contents of your .pub file (starts with 'ssh-rsa'). "
-        "It looks like a private key was pasted - never use the private key here."
+        "SSH_PUBLIC_KEY must contain the public key from your .pub file."
     )
 
 SUBNET_OCID = env("OCI_SUBNET_OCID")
@@ -120,14 +101,19 @@ AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
 
-# Tried in order on every attempt: biggest free size first, then smaller ones.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
+# Exactly one size: no smaller fallback.
+OCPUS = 2
+MEMORY_GB = 12
 
-# Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size.
-IS_FLEX = SHAPE.endswith(".Flex")
+# Reject conflicting legacy configuration.
+configured_shapes = env("SHAPE_CONFIGS")
+if configured_shapes:
+    normalized = configured_shapes.replace(" ", "")
+    if normalized != "2:12":
+        fail("SHAPE_CONFIGS must be exactly '2:12'.")
 
-if not IS_FLEX:
-    SHAPE_CONFIGS = [(0, 0)]
+if not SHAPE.endswith(".Flex"):
+    fail("This script is configured for a Flex shape only.")
 
 BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
 DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
@@ -157,7 +143,6 @@ def is_capacity_error(err):
 
 
 def find_existing_instance(compute):
-    """Return a matching instance unless it has been terminated."""
     instances = oci.pagination.list_call_get_all_results(
         compute.list_instances,
         compartment_id=COMPARTMENT,
@@ -175,46 +160,15 @@ def pick_availability_domain(identity):
     if AVAILABILITY_DOMAIN:
         return AVAILABILITY_DOMAIN
 
-    ads = identity.list_availability_domains(compartment_id=TENANCY).data
+    ads = identity.list_availability_domains(
+        compartment_id=TENANCY
+    ).data
 
     if not ads:
-        fail("No availability domains found - check region / credentials.")
+        fail("No availability domains found. Check region and credentials.")
 
     mask(ads[0].name)
     return ads[0].name
-
-
-def pick_subnet(network):
-    if SUBNET_OCID:
-        return SUBNET_OCID
-
-    subnets = oci.pagination.list_call_get_all_results(
-        network.list_subnets,
-        compartment_id=COMPARTMENT,
-        lifecycle_state="AVAILABLE",
-    ).data
-
-    public = [s for s in subnets if not s.prohibit_public_ip_on_vnic]
-
-    # A public subnet is only reachable if its route table points at an internet gateway.
-    usable = [
-        s for s in public
-        if has_internet_route(network, s.route_table_id)
-    ]
-
-    if not usable:
-        fail(
-            "No public subnet with an internet gateway found. In the OCI console: "
-            "Networking > Virtual Cloud Networks > Start VCN Wizard > "
-            "'Create VCN with Internet Connectivity'."
-        )
-
-    log(
-        f"Internet-connected public subnet found "
-        f"({len(usable)} available, using the first)."
-    )
-
-    return usable[0].id
 
 
 def has_internet_route(network, route_table_id):
@@ -229,6 +183,36 @@ def has_internet_route(network, route_table_id):
         and r.destination == "0.0.0.0/0"
         for r in rules
     )
+
+
+def pick_subnet(network):
+    if SUBNET_OCID:
+        return SUBNET_OCID
+
+    subnets = oci.pagination.list_call_get_all_results(
+        network.list_subnets,
+        compartment_id=COMPARTMENT,
+        lifecycle_state="AVAILABLE",
+    ).data
+
+    usable = [
+        s for s in subnets
+        if not s.prohibit_public_ip_on_vnic
+        and has_internet_route(network, s.route_table_id)
+    ]
+
+    if not usable:
+        fail(
+            "No public subnet with an internet gateway found. "
+            "Use an OCI VCN with Internet Connectivity."
+        )
+
+    log(
+        f"Internet-connected public subnet found "
+        f"({len(usable)} available, using the first)."
+    )
+
+    return usable[0].id
 
 
 def pick_image(compute):
@@ -263,7 +247,6 @@ def pick_image(compute):
 
 
 def wait_until_running(compute, instance_id, timeout=600):
-    """Wait for RUNNING; return the last observed state if the timeout expires."""
     end = time.time() + timeout
     state = None
 
@@ -291,43 +274,29 @@ def run():
     existing = find_existing_instance(compute)
 
     if existing:
-        existing_state = existing.lifecycle_state
+        state = existing.lifecycle_state
 
-        if existing_state == "RUNNING":
+        if state == "RUNNING":
             log("A matching instance is already RUNNING. Nothing to do.")
             set_github_output("done", "true")
             return
 
-        if existing_state == "STOPPED":
+        if state == "STOPPED":
             log(
                 "A matching instance exists but is STOPPED. "
-                "No duplicate will be created; manual action is required."
+                "Manual action is required."
             )
             return
 
-        log(
-            f"A matching instance already exists in state {existing_state}. "
-            "Waiting for RUNNING..."
-        )
+        log(f"Matching instance exists in state {state}. Waiting...")
 
-        existing_state = wait_until_running(compute, existing.id)
+        state = wait_until_running(compute, existing.id)
 
-        if existing_state == "RUNNING":
+        if state == "RUNNING":
             log("The existing instance is now RUNNING.")
             set_github_output("done", "true")
-
-        elif existing_state in ("TERMINATED", "TERMINATING"):
-            log(
-                f"The existing instance changed to {existing_state}. "
-                "A later run can retry."
-            )
-
         else:
-            log(
-                f"The existing instance is still not ready "
-                f"(last state: {existing_state}). "
-                "A later scheduled run will check again."
-            )
+            log(f"Existing instance is not ready. Last state: {state}")
 
         return
 
@@ -335,128 +304,104 @@ def run():
     subnet_id = pick_subnet(network)
     image_id = pick_image(compute)
 
-    sizes = (
-        ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS)
-        if IS_FLEX
-        else "fixed size"
+    log(
+        f"Region {OCI_CONFIG['region']} | {SHAPE} | "
+        f"target: {OCPUS} OCPU/{MEMORY_GB} GB RAM"
     )
-
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
 
-    while True:
+    while time.time() < deadline:
         attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
 
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = (
-                f"{ocpus:g} OCPU/{mem:g} GB"
-                if IS_FLEX
-                else "fixed size"
-            )
+        details = oci.core.models.LaunchInstanceDetails(
+            compartment_id=COMPARTMENT,
+            availability_domain=ad,
+            display_name=DISPLAY_NAME,
+            shape=SHAPE,
+            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                ocpus=OCPUS,
+                memory_in_gbs=MEMORY_GB,
+            ),
+            source_details=oci.core.models.InstanceSourceViaImageDetails(
+                image_id=image_id,
+                boot_volume_size_in_gbs=BOOT_VOLUME_GB,
+            ),
+            create_vnic_details=oci.core.models.CreateVnicDetails(
+                subnet_id=subnet_id,
+                assign_public_ip=True,
+            ),
+            metadata={
+                "ssh_authorized_keys": SSH_PUBLIC_KEY
+            },
+        )
 
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=(
-                    oci.core.models.LaunchInstanceShapeConfigDetails(
-                        ocpus=ocpus,
-                        memory_in_gbs=mem,
-                    )
-                    if IS_FLEX
-                    else None
-                ),
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id,
-                    boot_volume_size_in_gbs=BOOT_VOLUME_GB,
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id,
-                    assign_public_ip=True,
-                ),
-                metadata={
-                    "ssh_authorized_keys": SSH_PUBLIC_KEY
-                },
-            )
+        try:
+            inst = compute.launch_instance(
+                details,
+                retry_strategy=NO_RETRY,
+            ).data
 
-            try:
-                inst = compute.launch_instance(
-                    details,
-                    retry_strategy=NO_RETRY,
-                ).data
-
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
-
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-
-                if (
-                    err.code == "LimitExceeded"
-                    or "service limit" in (err.message or "").lower()
-                ):
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-
-                    if limit_hits == len(SHAPE_CONFIGS):
-                        log(
-                            "All configured sizes were refused because of service limits. "
-                            "Check your Oracle Cloud A1 quota and existing instances."
-                        )
-                        set_github_output("done", "true")
-                        return
-
-                    continue
-
-                raise
-
-            mask(inst.id)
-
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-
-            state = wait_until_running(compute, inst.id)
-
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+        except oci.exceptions.ServiceError as err:
+            if is_capacity_error(err):
+                log(
+                    f"#{attempt} 2 OCPU/12 GB: out of capacity. "
+                    "Retrying..."
+                )
+                time.sleep(RETRY_INTERVAL)
                 continue
 
-            if state != "RUNNING":
+            if err.status == 429:
+                log(f"#{attempt} rate limited (429). Backing off.")
+                time.sleep(RETRY_INTERVAL * 3)
+                continue
+
+            if (
+                err.code == "LimitExceeded"
+                or "service limit" in (err.message or "").lower()
+            ):
                 log(
-                    f"Instance is not ready yet (last state: {state}). "
-                    "A later scheduled run will check again."
+                    "Oracle service limit exceeded. "
+                    "Check your A1 quota and existing instances."
                 )
+                set_github_output("done", "true")
                 return
 
-            log(
-                "SUCCESS: instance is RUNNING. "
-                "Open Oracle Cloud Console to view its IP and connection details."
-            )
+            raise
 
-            set_github_output("done", "true")
+        mask(inst.id)
+
+        log("Launch accepted with 2 OCPU/12 GB! Waiting for RUNNING...")
+
+        state = wait_until_running(compute, inst.id)
+
+        if state in ("TERMINATED", "TERMINATING"):
+            log(f"Instance went to {state}. Retrying.")
+            continue
+
+        if state != "RUNNING":
+            log(
+                f"Instance is not ready yet (last state: {state}). "
+                "A later run will check again."
+            )
             return
 
-        if time.time() + wait > deadline:
-            log(
-                f"No capacity this run ({attempt} attempt(s)). "
-                "Next scheduled run will retry."
-            )
-            return
+        log(
+            "SUCCESS: 2 OCPU/12 GB instance is RUNNING. "
+            "Open Oracle Cloud Console for connection details."
+        )
 
-        time.sleep(wait)
+        set_github_output("done", "true")
+        return
+
+    log(
+        f"No capacity during this run ({attempt} attempt(s)). "
+        "Next scheduled run will retry."
+    )
 
 
 def main():
-    # Never let a raw traceback reach the log: OCI errors embed OCIDs and URLs.
     try:
         run()
 
@@ -479,7 +424,7 @@ def main():
         )
 
         fail(
-            f"Invalid OCI config, check these secrets: "
+            "Invalid OCI config, check these secrets: "
             f"{', '.join(fields) or 'unknown'}"
         )
 
