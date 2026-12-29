@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 import time
 import oci
@@ -26,7 +27,8 @@ IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 RUN_MINUTES = 345 if IS_MANUAL_RUN else 12
 
 RETRY_INTERVAL = 80
-RATE_LIMIT_WAIT = 180
+RATE_LIMIT_BASE_WAIT = 10
+RATE_LIMIT_MAX_WAIT = 60
 INSTANCE_WAIT_SECONDS = 20 * 60
 
 NO_RETRY = oci.retry.NoneRetryStrategy()
@@ -465,6 +467,7 @@ def main():
     print("\nAll launch requirements are ready.")
 
     started = time.monotonic()
+    rate_limit_streak = 0
 
     while time.monotonic() - started < RUN_MINUTES * 60:
 
@@ -489,15 +492,24 @@ def main():
             if not is_capacity_error(error):
                 raise
 
-            wait_time = (
-                RATE_LIMIT_WAIT
-                if error.status == 429
-                else RETRY_INTERVAL
-            )
+            if error.status == 429:
+                rate_limit_streak += 1
+                backoff_ceiling = min(
+                    RATE_LIMIT_BASE_WAIT * (2 ** (rate_limit_streak - 1)),
+                    RATE_LIMIT_MAX_WAIT,
+                )
+                wait_time = random.uniform(
+                    backoff_ceiling * 0.8,
+                    backoff_ceiling,
+                )
+                print("\nOracle API rate limit reached (HTTP 429).")
+            else:
+                # Keep the 429 streak: capacity errors do not reset rate-limit backoff.
+                wait_time = RETRY_INTERVAL
+                print("\nOracle host capacity is unavailable.")
 
-            print("\nOracle capacity is unavailable.")
             print(f"Oracle response: {error.message}")
-            print(f"Retrying in {wait_time} seconds...")
+            print(f"Retrying in {wait_time:.1f} seconds...")
 
             remaining = (
                 RUN_MINUTES * 60
