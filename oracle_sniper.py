@@ -25,7 +25,7 @@ OS_VERSION = "24.04"
 # Keep this below 15 minutes to reduce overlapping runs.
 RUN_MINUTES = 12
 
-RETRY_INTERVAL = 50
+RETRY_INTERVAL = 60
 RATE_LIMIT_WAIT = 180
 INSTANCE_WAIT_SECONDS = 20 * 60
 
