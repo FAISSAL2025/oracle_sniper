@@ -70,7 +70,7 @@ def create_clients():
     fingerprint = env("OCI_FINGERPRINT", required=True)
 
     key_content = env("OCI_PRIVATE_KEY", required=True)
-    key_content = key_content.replace("\\\n", "\n")
+    key_content = key_content.replace("\\n", "\n")
 
     passphrase = env("OCI_KEY_PASSPHRASE")
 
