@@ -50,11 +50,11 @@ def github_output(key, value):
 
     if path:
         with open(path, "a", encoding="utf-8") as file:
-            file.write(f"{key}={value}\\n")
+            file.write(f"{key}={value}\n")
 
 
 def stop(message):
-    print(f"\\nERROR: {message}")
+    print(f"\nERROR: {message}")
     github_output("done", "false")
     sys.exit(1)
 
@@ -70,7 +70,7 @@ def create_clients():
     fingerprint = env("OCI_FINGERPRINT", required=True)
 
     key_content = env("OCI_PRIVATE_KEY", required=True)
-    key_content = key_content.replace("\\\\n", "\\n")
+    key_content = key_content.replace("\\\n", "\n")
 
     passphrase = env("OCI_KEY_PASSPHRASE")
 
@@ -321,7 +321,7 @@ def launch_instance(
 
     instance = response.data
 
-    print("\\nInstance launch request accepted.")
+    print("\nInstance launch request accepted.")
     print(f"Instance ID: {instance.id}")
     print(f"Instance state: {instance.lifecycle_state}")
 
@@ -334,7 +334,7 @@ def launch_instance(
 
 def wait_until_running(compute, instance_id):
 
-    print("\\nWaiting for instance to become RUNNING...")
+    print("\nWaiting for instance to become RUNNING...")
 
     started = time.monotonic()
 
@@ -346,7 +346,7 @@ def wait_until_running(compute, instance_id):
         print(f"Instance state: {state}")
 
         if state == "RUNNING":
-            print("\\nInstance is RUNNING.")
+            print("\nInstance is RUNNING.")
             github_output("done", "true")
             return True
 
@@ -420,7 +420,7 @@ def main():
 
     identity, compute, network = create_clients()
 
-    print("\\nOCI authentication successful.")
+    print("\nOCI authentication successful.")
 
     # Check for an existing instance before attempting a launch.
     existing = find_existing_instance(
@@ -462,13 +462,13 @@ def main():
         compartment_id,
     )
 
-    print("\\nAll launch requirements are ready.")
+    print("\nAll launch requirements are ready.")
 
     started = time.monotonic()
 
     while time.monotonic() - started < RUN_MINUTES * 60:
 
-        print("\\nAttempting to launch A1 Flex instance...")
+        print("\nAttempting to launch A1 Flex instance...")
 
         # Retry only the launch request.
         # Never retry launching after a request has been accepted.
@@ -495,7 +495,7 @@ def main():
                 else RETRY_INTERVAL
             )
 
-            print("\\nOracle capacity is unavailable.")
+            print("\nOracle capacity is unavailable.")
             print(f"Oracle response: {error.message}")
             print(f"Retrying in {wait_time} seconds...")
 
@@ -517,7 +517,7 @@ def main():
 
     github_output("done", "false")
 
-    print("\\nRetry period finished.")
+    print("\nRetry period finished.")
     print("No instance was created. A later run can retry.")
 
 
