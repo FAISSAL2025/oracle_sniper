@@ -24,7 +24,7 @@ OS_VERSION = "24.04"
 # Manual runs get the longest practical GitHub-hosted job window.
 # Scheduled runs retain the original 12-minute window.
 IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-RUN_MINUTES = 345 if IS_MANUAL_RUN else 12
+RUN_MINUTES = 345  # Same retry window for scheduled and manual runs.
 
 RETRY_INTERVAL = 80
 RATE_LIMIT_BASE_WAIT = 10
