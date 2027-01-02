@@ -2,6 +2,15 @@ name: OCI A1 Sniper
 
 on:
   workflow_dispatch:
+    inputs:
+      source:
+        description: "Who dispatched this search session"
+        required: false
+        type: choice
+        options:
+          - manual
+          - automated
+        default: manual
 
 permissions:
   contents: read
@@ -39,8 +48,7 @@ jobs:
           OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
           OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
-          OCI_REGION: ${{ vars.OCI_REGION }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          RUN_SOURCE: ${{ inputs.source || 'manual' }}
         run: python -u oracle_sniper.py
 
       - name: Disable this workflow (instance obtained)
