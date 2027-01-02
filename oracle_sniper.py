@@ -316,6 +316,7 @@ def start_instance_and_wait(compute, instance_id):
     if instance.lifecycle_state == "STOPPING":
         print("\nWaiting for the previous STOP operation to finish...")
         started = time.monotonic()
+        timeout_seconds = INSTANCE_WAIT_SECONDS
         while time.monotonic() - started < timeout_seconds:
             instance = compute.get_instance(instance_id).data
             if instance.lifecycle_state == "STOPPED":
