@@ -64,7 +64,7 @@ def create_clients():
     user = env("OCI_USER_OCID", required=True)
     fingerprint = env("OCI_FINGERPRINT", required=True)
 
-    key_content = env("OCI_PRIVATE_KEY", required=True).replace("\\n", "\n")
+    key_content = env("OCI_PRIVATE_KEY", required=True).replace("\n", "\n")
     passphrase = env("OCI_KEY_PASSPHRASE")
 
     config = {
@@ -286,7 +286,7 @@ def launch_instance(
 # ============================================================
 
 def wait_for_state(compute, instance_id, target_state, timeout_seconds=INSTANCE_WAIT_SECONDS):
-    print(f"\\nWaiting for instance state {target_state}...")
+    print(f"\nWaiting for instance state {target_state}...")
     started = time.monotonic()
 
     while time.monotonic() - started < timeout_seconds:
@@ -295,7 +295,7 @@ def wait_for_state(compute, instance_id, target_state, timeout_seconds=INSTANCE_
         print(f"Instance state: {state}")
 
         if state == target_state:
-            print(f"\\nInstance reached {target_state}.")
+            print(f"\nInstance reached {target_state}.")
             return True
 
         if state in ("TERMINATED", "TERMINATING"):
@@ -317,7 +317,7 @@ def stop_instance_and_wait(compute, instance_id):
         if not wait_for_state(compute, instance_id, "RUNNING"):
             return False
 
-    print("\\nSending STOP action immediately after launch...")
+    print("\nSending STOP action immediately after launch...")
     compute.instance_action(instance_id, "STOP")
     return wait_for_state(compute, instance_id, "STOPPED")
 
@@ -368,13 +368,13 @@ def main():
     ssh_public_key = env("SSH_PUBLIC_KEY", required=True)
 
     identity, compute, network = create_clients()
-    print("\\nOCI authentication successful.")
+    print("\nOCI authentication successful.")
 
     domains = get_availability_domains(identity, compartment_id)
     existing = check_existing_instance(compute, compartment_id)
 
     if existing:
-        print(f"\\nTarget instance already exists: {existing.id}")
+        print(f"\nTarget instance already exists: {existing.id}")
         if existing.lifecycle_state == "STOPPED":
             github_output("done", "true")
             return
@@ -396,7 +396,7 @@ def main():
     subnet_id = get_public_subnet(network, compartment_id)
     image_id = get_ubuntu_image(compute, compartment_id)
 
-    print("\\nAll launch requirements are ready.")
+    print("\nAll launch requirements are ready.")
     started = time.monotonic()
     rate_limit_streak = 0
 
@@ -405,7 +405,7 @@ def main():
             if time.monotonic() - started >= RUN_MINUTES * 60:
                 break
 
-            print(f"\\nTrying the 2/12 instance in {domain}...")
+            print(f"\nTrying the 2/12 instance in {domain}...")
             try:
                 instance = launch_instance(
                     compute,
@@ -427,10 +427,10 @@ def main():
                         RATE_LIMIT_MAX_WAIT,
                     )
                     wait_time = random.uniform(ceiling * 0.8, ceiling)
-                    print("\\nOracle API rate limit reached (HTTP 429).")
+                    print("\nOracle API rate limit reached (HTTP 429).")
                 else:
                     wait_time = RETRY_INTERVAL
-                    print("\\nOracle capacity or service limit rejected this attempt.")
+                    print("\nOracle capacity or service limit rejected this attempt.")
 
                 print(f"Oracle response: {error.message}")
                 print(f"Waiting {wait_time:.1f} seconds before the next AD attempt...")
@@ -451,7 +451,7 @@ def main():
             time.sleep(wait_time)
 
     github_output("done", "false")
-    print("\\nRetry period finished; no 2 OCPU / 12 GB instance was obtained.")
+    print("\nRetry period finished; no 2 OCPU / 12 GB instance was obtained.")
 
 
 if __name__ == "__main__":
