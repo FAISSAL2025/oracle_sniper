@@ -332,7 +332,7 @@ def is_capacity_error(error):
 
     message = str(error).lower()
 
-    if error.status == 429:
+    if error.status == 429 or getattr(error, "code", None) in ("LimitExceeded", "ServiceLimitExceeded"):
         return True
 
     capacity_terms = (
@@ -416,14 +416,6 @@ def main():
                     ssh_public_key,
                     INSTANCE_NAME,
                 )
-                rate_limit_streak = 0
-
-                # OCI Launch creates and starts the VM. Stop it as soon as
-                # it reaches RUNNING, then confirm STOPPED before success.
-                complete = stop_instance_and_wait(compute, instance.id)
-                github_output("done", "true" if complete else "false")
-                return
-
             except oci.exceptions.ServiceError as error:
                 if not is_capacity_error(error):
                     raise
@@ -443,6 +435,14 @@ def main():
                 print(f"Oracle response: {error.message}")
                 print(f"Waiting {wait_time:.1f} seconds before the next AD attempt...")
                 time.sleep(wait_time)
+                continue
+
+            # The launch was accepted: never try another AD or launch again.
+            # Stop the created VM and verify STOPPED before reporting success.
+            rate_limit_streak = 0
+            complete = stop_instance_and_wait(compute, instance.id)
+            github_output("done", "true" if complete else "false")
+            return
 
         remaining = RUN_MINUTES * 60 - (time.monotonic() - started)
         if remaining > 0:
