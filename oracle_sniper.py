@@ -340,7 +340,10 @@ def wait_until_running(compute, instance_id, timeout_seconds=INSTANCE_WAIT_SECON
     started = time.monotonic()
 
     while time.monotonic() - started < timeout_seconds:
-        instance = compute.get_instance(instance_id).data
+        instance = call_with_transient_retry(
+            lambda: compute.get_instance(instance_id).data,
+            "instance state check",
+        )
         state = instance.lifecycle_state
         print(f"Instance state: {state}")
 
@@ -358,7 +361,10 @@ def wait_until_running(compute, instance_id, timeout_seconds=INSTANCE_WAIT_SECON
 
 
 def start_instance_and_wait(compute, instance_id):
-    instance = compute.get_instance(instance_id).data
+    instance = call_with_transient_retry(
+        lambda: compute.get_instance(instance_id).data,
+        "existing instance lookup",
+    )
     if instance.lifecycle_state == "RUNNING":
         print("Instance is already RUNNING.")
         return True
@@ -384,11 +390,13 @@ def is_capacity_error(error):
     if not isinstance(error, oci.exceptions.ServiceError):
         return False
 
-    message = str(error).lower()
-
-    if error.status == 429 or getattr(error, "code", None) in ("LimitExceeded", "ServiceLimitExceeded"):
+    if error.status == 429:
         return True
 
+    if getattr(error, "code", None) in ("LimitExceeded", "ServiceLimitExceeded"):
+        return True
+
+    message = str(error).lower()
     capacity_terms = (
         "out of host capacity",
         "capacity",
@@ -396,10 +404,30 @@ def is_capacity_error(error):
         "service limit",
     )
 
-    if error.status in (409, 500, 503):
+    if error.status == 409:
         return any(term in message for term in capacity_terms)
 
-    return False
+    # Retry transient OCI service-side failures instead of ending the whole session.
+    return error.status in (500, 502, 503, 504)
+
+
+def call_with_transient_retry(operation, description, max_attempts=5):
+    """Retry safe OCI read operations on throttling and transient server errors."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return operation()
+        except oci.exceptions.ServiceError as error:
+            transient = error.status == 429 or error.status in (500, 502, 503, 504)
+            if not transient or attempt == max_attempts:
+                raise
+
+            wait_time = min(10 * (2 ** (attempt - 1)), 60)
+            print(
+                f"Temporary OCI error during {description} "
+                f"(HTTP {error.status}); retry {attempt}/{max_attempts - 1} "
+                f"in {wait_time}s."
+            )
+            time.sleep(wait_time)
 
 
 # ============================================================
@@ -430,13 +458,23 @@ def main():
     print("\nOCI authentication successful.")
 
     print(f"Connected OCI region: {REGION}")
-    domains = get_availability_domains(identity, compartment_id)
-    existing = check_existing_instance(compute, compartment_id)
-    check_other_a1_instances(
-        identity,
-        compute,
-        env("OCI_TENANCY_OCID", required=True),
-        existing,
+    domains = call_with_transient_retry(
+        lambda: get_availability_domains(identity, compartment_id),
+        "availability-domain lookup",
+    )
+    existing = call_with_transient_retry(
+        lambda: check_existing_instance(compute, compartment_id),
+        "existing target-instance lookup",
+    )
+    # This check is deliberately fail-closed: permission errors are not retried or bypassed.
+    call_with_transient_retry(
+        lambda: check_other_a1_instances(
+            identity,
+            compute,
+            env("OCI_TENANCY_OCID", required=True),
+            existing,
+        ),
+        "A1 quota pre-check",
     )
 
     if existing:
@@ -445,8 +483,14 @@ def main():
         github_output("done", "true" if complete else "false")
         return
 
-    subnet_id = get_public_subnet(network, compartment_id)
-    image_id = get_ubuntu_image(compute, compartment_id)
+    subnet_id = call_with_transient_retry(
+        lambda: get_public_subnet(network, compartment_id),
+        "regional public-subnet lookup",
+    )
+    image_id = call_with_transient_retry(
+        lambda: get_ubuntu_image(compute, compartment_id),
+        "Ubuntu image lookup",
+    )
 
     print("\nAll launch requirements are ready.")
     search_deadline = script_started + RUN_MINUTES * 60
