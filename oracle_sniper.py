@@ -313,10 +313,25 @@ def start_instance_and_wait(compute, instance_id):
         print("Instance is already RUNNING.")
         return True
 
+    if instance.lifecycle_state == "STOPPING":
+        print("\nWaiting for the previous STOP operation to finish...")
+        started = time.monotonic()
+        while time.monotonic() - started < timeout_seconds:
+            instance = compute.get_instance(instance_id).data
+            if instance.lifecycle_state == "STOPPED":
+                break
+            if instance.lifecycle_state == "RUNNING":
+                return True
+            if instance.lifecycle_state in ("TERMINATED", "TERMINATING"):
+                raise RuntimeError(f"Instance entered unexpected state: {instance.lifecycle_state}")
+            time.sleep(15)
+        else:
+            return False
+
     if instance.lifecycle_state == "STOPPED":
         print("\nSending START action...")
         compute.instance_action(instance_id, "START")
-    elif instance.lifecycle_state in ("STOPPING", "STARTING", "PROVISIONING"):
+    elif instance.lifecycle_state in ("STARTING", "PROVISIONING"):
         print(f"Instance is in {instance.lifecycle_state}; waiting for RUNNING.")
     else:
         raise RuntimeError(
