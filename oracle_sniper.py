@@ -20,8 +20,8 @@ BOOT_VOLUME_GB = 50
 OS_NAME = "Canonical Ubuntu"
 OS_VERSION = "24.04"
 
-IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-RUN_MINUTES = 330
+RUN_SOURCE = os.environ.get("RUN_SOURCE", "manual").strip().lower()
+RUN_MINUTES = 325
 
 RETRY_INTERVAL = 80
 RATE_LIMIT_BASE_WAIT = 10
@@ -67,11 +67,18 @@ def create_clients():
     key_content = env("OCI_PRIVATE_KEY", required=True).replace("\n", "\n")
     passphrase = env("OCI_KEY_PASSPHRASE")
 
+    requested_region = env("OCI_REGION")
+    if requested_region and requested_region != REGION:
+        raise RuntimeError(
+            f"Region mismatch: this project is locked to {REGION}, "
+            f"but OCI_REGION is set to {requested_region}. No OCI action was taken."
+        )
+
     config = {
         "user": user,
         "tenancy": tenancy,
         "fingerprint": fingerprint,
-        "region": env("OCI_REGION") or REGION,
+        "region": REGION,
         "key_content": key_content,
     }
 
@@ -147,6 +154,7 @@ def get_public_subnet(network, compartment_id):
         subnet for subnet in response.data
         if subnet.lifecycle_state == "AVAILABLE"
         and not subnet.prohibit_public_ip_on_vnic
+        and subnet.availability_domain is None
     ]
 
     for subnet in candidates:
@@ -156,7 +164,9 @@ def get_public_subnet(network, compartment_id):
             return subnet.id
 
     raise RuntimeError(
-        "No available public subnet with an enabled Internet Gateway route was found."
+        "No AVAILABLE public regional subnet (availability_domain=null) with "
+        "an enabled Internet Gateway route was found. AD-specific subnets are "
+        "not used because the search rotates across AD-1, AD-2 and AD-3."
     )
 
 
@@ -199,6 +209,46 @@ def list_instances(compute, compartment_id):
         compartment_id=compartment_id,
     )
     return response.data
+
+
+def check_other_a1_instances(identity, compute, tenancy_id, target_instance):
+    """Fail closed if another non-terminated A1 Flex VM exists anywhere visible in the tenancy."""
+    compartments = oci.pagination.list_call_get_all_results(
+        identity.list_compartments,
+        compartment_id=tenancy_id,
+        compartment_id_in_subtree=True,
+        access_level="ANY",
+    ).data
+
+    compartment_ids = [tenancy_id]
+    compartment_ids.extend(
+        item.id for item in compartments
+        if item.lifecycle_state == "ACTIVE"
+    )
+
+    target_id = target_instance.id if target_instance else None
+    other_instances = []
+    for compartment_id in dict.fromkeys(compartment_ids):
+        for instance in list_instances(compute, compartment_id):
+            if (
+                instance.shape == SHAPE
+                and instance.lifecycle_state != "TERMINATED"
+                and instance.id != target_id
+            ):
+                other_instances.append(instance)
+
+    if other_instances:
+        details = "; ".join(
+            f"{item.display_name} ({item.lifecycle_state}, {item.shape_config.ocpus if item.shape_config else '?'} OCPU)"
+            for item in other_instances
+        )
+        raise RuntimeError(
+            "Another non-terminated VM.Standard.A1.Flex instance exists in the tenancy: "
+            f"{details}. The 2 OCPU / 12 GB target will not be launched or changed. "
+            "No existing instance was stopped or deleted."
+        )
+
+    print(f"A1 quota pre-check passed across {len(compartment_ids)} tenancy compartments.")
 
 
 def check_existing_instance(compute, compartment_id):
@@ -357,6 +407,11 @@ def is_capacity_error(error):
 # ============================================================
 
 def main():
+    script_started = time.monotonic()
+
+    if RUN_SOURCE not in ("manual", "automated"):
+        raise RuntimeError("RUN_SOURCE must be either 'manual' or 'automated'.")
+
     print("=" * 60)
     print("OCI A1 - SEARCH ONLY FOR 2 OCPU / 12 GB")
     print("=" * 60)
@@ -365,8 +420,8 @@ def main():
     print(f"Target instance: {OCPUS} OCPU / {MEMORY_GB} GB RAM")
     print("Availability Domain order: AD-1, AD-2, AD-3")
     print(f"Boot volume: {BOOT_VOLUME_GB} GB")
-    print(f"Run mode: {'MANUAL' if IS_MANUAL_RUN else 'SCHEDULED'}")
-    print(f"Retry window: {RUN_MINUTES} minutes")
+    print(f"Run source: {'AUTOMATED (Cloudflare scheduler)' if RUN_SOURCE == 'automated' else 'MANUAL (user dispatch)'}")
+    print(f"Search deadline: {RUN_MINUTES} minutes from script start; startup allowance: up to {INSTANCE_WAIT_SECONDS // 60} minutes")
 
     compartment_id = env("OCI_COMPARTMENT_OCID", required=True)
     ssh_public_key = env("SSH_PUBLIC_KEY", required=True)
@@ -374,8 +429,15 @@ def main():
     identity, compute, network = create_clients()
     print("\nOCI authentication successful.")
 
+    print(f"Connected OCI region: {REGION}")
     domains = get_availability_domains(identity, compartment_id)
     existing = check_existing_instance(compute, compartment_id)
+    check_other_a1_instances(
+        identity,
+        compute,
+        env("OCI_TENANCY_OCID", required=True),
+        existing,
+    )
 
     if existing:
         print(f"\nTarget instance already exists: {existing.id}")
@@ -387,12 +449,12 @@ def main():
     image_id = get_ubuntu_image(compute, compartment_id)
 
     print("\nAll launch requirements are ready.")
-    started = time.monotonic()
+    search_deadline = script_started + RUN_MINUTES * 60
     rate_limit_streak = 0
 
-    while time.monotonic() - started < RUN_MINUTES * 60:
+    while time.monotonic() < search_deadline:
         for domain in domains:
-            if time.monotonic() - started >= RUN_MINUTES * 60:
+            if time.monotonic() >= search_deadline:
                 break
 
             print(f"\nTrying the 2/12 instance in {domain}...")
@@ -424,7 +486,9 @@ def main():
 
                 print(f"Oracle response: {error.message}")
                 print(f"Waiting {wait_time:.1f} seconds before the next AD attempt...")
-                time.sleep(wait_time)
+                remaining = search_deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(wait_time, remaining))
                 continue
 
             # The launch was accepted: keep the VM running; do not stop it.
@@ -434,7 +498,7 @@ def main():
             github_output("done", "true" if complete else "false")
             return
 
-        remaining = RUN_MINUTES * 60 - (time.monotonic() - started)
+        remaining = search_deadline - time.monotonic()
         if remaining > 0:
             wait_time = min(RETRY_INTERVAL, remaining)
             print(f"All three ADs tried; restarting AD-1/AD-2/AD-3 rotation in {wait_time:.0f}s.")
