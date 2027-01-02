@@ -285,8 +285,8 @@ def launch_instance(
 # WAIT FOR INSTANCE
 # ============================================================
 
-def wait_for_state(compute, instance_id, target_state, timeout_seconds=INSTANCE_WAIT_SECONDS):
-    print(f"\nWaiting for instance state {target_state}...")
+def wait_until_running(compute, instance_id, timeout_seconds=INSTANCE_WAIT_SECONDS):
+    print("\nWaiting for instance to become RUNNING...")
     started = time.monotonic()
 
     while time.monotonic() - started < timeout_seconds:
@@ -294,8 +294,8 @@ def wait_for_state(compute, instance_id, target_state, timeout_seconds=INSTANCE_
         state = instance.lifecycle_state
         print(f"Instance state: {state}")
 
-        if state == target_state:
-            print(f"\nInstance reached {target_state}.")
+        if state == "RUNNING":
+            print("\nInstance is RUNNING.")
             return True
 
         if state in ("TERMINATED", "TERMINATING"):
@@ -303,23 +303,27 @@ def wait_for_state(compute, instance_id, target_state, timeout_seconds=INSTANCE_
 
         time.sleep(15)
 
-    print(f"Instance did not reach {target_state} within the timeout.")
+    print("Instance did not reach RUNNING within the timeout.")
     return False
 
 
-def stop_instance_and_wait(compute, instance_id):
+def start_instance_and_wait(compute, instance_id):
     instance = compute.get_instance(instance_id).data
-    if instance.lifecycle_state == "STOPPED":
-        print("Instance is already STOPPED.")
+    if instance.lifecycle_state == "RUNNING":
+        print("Instance is already RUNNING.")
         return True
 
-    if instance.lifecycle_state != "RUNNING":
-        if not wait_for_state(compute, instance_id, "RUNNING"):
-            return False
+    if instance.lifecycle_state == "STOPPED":
+        print("\nSending START action...")
+        compute.instance_action(instance_id, "START")
+    elif instance.lifecycle_state in ("STOPPING", "STARTING", "PROVISIONING"):
+        print(f"Instance is in {instance.lifecycle_state}; waiting for RUNNING.")
+    else:
+        raise RuntimeError(
+            f"Cannot safely start instance from state {instance.lifecycle_state}."
+        )
 
-    print("\nSending STOP action immediately after launch...")
-    compute.instance_action(instance_id, "STOP")
-    return wait_for_state(compute, instance_id, "STOPPED")
+    return wait_until_running(compute, instance_id)
 
 
 # ============================================================
@@ -375,23 +379,9 @@ def main():
 
     if existing:
         print(f"\nTarget instance already exists: {existing.id}")
-        if existing.lifecycle_state == "STOPPED":
-            github_output("done", "true")
-            return
-        if existing.lifecycle_state == "RUNNING":
-            complete = stop_instance_and_wait(compute, existing.id)
-            github_output("done", "true" if complete else "false")
-            return
-        if existing.lifecycle_state in ("PROVISIONING", "STARTING", "STOPPING"):
-            if existing.lifecycle_state == "STOPPING":
-                complete = wait_for_state(compute, existing.id, "STOPPED")
-            else:
-                complete = stop_instance_and_wait(compute, existing.id)
-            github_output("done", "true" if complete else "false")
-            return
-        raise RuntimeError(
-            f"Target instance is in state {existing.lifecycle_state}; manual review is required."
-        )
+        complete = start_instance_and_wait(compute, existing.id)
+        github_output("done", "true" if complete else "false")
+        return
 
     subnet_id = get_public_subnet(network, compartment_id)
     image_id = get_ubuntu_image(compute, compartment_id)
@@ -437,10 +427,10 @@ def main():
                 time.sleep(wait_time)
                 continue
 
-            # The launch was accepted: never try another AD or launch again.
-            # Stop the created VM and verify STOPPED before reporting success.
+            # The launch was accepted: keep the VM running; do not stop it.
+            # Verify RUNNING before reporting success.
             rate_limit_streak = 0
-            complete = stop_instance_and_wait(compute, instance.id)
+            complete = wait_until_running(compute, instance.id)
             github_output("done", "true" if complete else "false")
             return
 
