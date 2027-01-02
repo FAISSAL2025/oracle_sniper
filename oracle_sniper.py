@@ -98,7 +98,7 @@ def create_clients():
 
 def get_availability_domains(identity, compartment_id):
     response = identity.list_availability_domains(compartment_id=compartment_id)
-    by_name = {item.name.rsplit("-", 1)[-1]: item.name for item in response.data}
+    by_name = {suffix: item.name for item in response.data for suffix in ("AD-1", "AD-2", "AD-3") if item.name.endswith("-" + suffix)}
 
     ordered = []
     for suffix in ("AD-2", "AD-3", "AD-1"):
