@@ -21,7 +21,7 @@ OS_NAME = "Canonical Ubuntu"
 OS_VERSION = "24.04"
 
 IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-RUN_MINUTES = 345
+RUN_MINUTES = 330
 
 RETRY_INTERVAL = 80
 RATE_LIMIT_BASE_WAIT = 10
