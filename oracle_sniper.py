@@ -71,7 +71,7 @@ def create_clients():
         "user": user,
         "tenancy": tenancy,
         "fingerprint": fingerprint,
-        "region": env("OCI_REGION", REGION),
+        "region": env("OCI_REGION") or REGION,
         "key_content": key_content,
     }
 
