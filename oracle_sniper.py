@@ -11,11 +11,10 @@ import oci
 
 REGION = "eu-frankfurt-1"
 SHAPE = "VM.Standard.A1.Flex"
-OCPUS = 1
-MEMORY_GB = 6
+OCPUS = 2
+MEMORY_GB = 12
 
-INSTANCE_NAMES = ("free-arm-server-1", "free-arm-server-2")
-LEGACY_INSTANCE_NAME = "free-arm-server"
+INSTANCE_NAME = "free-arm-server-2ocpu-12gb"
 BOOT_VOLUME_GB = 50
 
 OS_NAME = "Canonical Ubuntu"
@@ -101,7 +100,7 @@ def get_availability_domains(identity, compartment_id):
     by_name = {suffix: item.name for item in response.data for suffix in ("AD-1", "AD-2", "AD-3") if item.name.endswith("-" + suffix)}
 
     ordered = []
-    for suffix in ("AD-2", "AD-3", "AD-1"):
+    for suffix in ("AD-1", "AD-2", "AD-3"):
         if suffix in by_name:
             ordered.append(by_name[suffix])
 
@@ -202,54 +201,34 @@ def list_instances(compute, compartment_id):
     return response.data
 
 
-def check_existing_instances(compute, compartment_id):
+def check_existing_instance(compute, compartment_id):
     instances = list_instances(compute, compartment_id)
-    found = {}
-
-    legacy = [
+    matches = [
         item for item in instances
-        if item.display_name == LEGACY_INSTANCE_NAME
+        if item.display_name == INSTANCE_NAME
         and item.lifecycle_state != "TERMINATED"
     ]
-    if legacy:
-        item = legacy[0]
+
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise RuntimeError(f"More than one non-terminated instance named {INSTANCE_NAME} exists.")
+
+    instance = matches[0]
+    config = instance.shape_config
+    if (
+        instance.shape != SHAPE
+        or config is None
+        or config.ocpus != OCPUS
+        or config.memory_in_gbs != MEMORY_GB
+    ):
         raise RuntimeError(
-            "A legacy instance named 'free-arm-server' still exists "
-            f"(state: {item.lifecycle_state}). It will not be deleted or modified. "
-            "Review it in OCI before continuing with the two-instance plan."
+            f"Instance {INSTANCE_NAME} exists with different specifications. "
+            "No existing instance will be modified or deleted."
         )
 
-    for name in INSTANCE_NAMES:
-        matches = [
-            item for item in instances
-            if item.display_name == name
-            and item.lifecycle_state != "TERMINATED"
-        ]
-
-        if not matches:
-            continue
-
-        if len(matches) > 1:
-            raise RuntimeError(f"More than one non-terminated instance named {name} exists.")
-
-        instance = matches[0]
-        config = instance.shape_config
-
-        if (
-            instance.shape != SHAPE
-            or config is None
-            or config.ocpus != OCPUS
-            or config.memory_in_gbs != MEMORY_GB
-        ):
-            raise RuntimeError(
-                f"Instance {name} exists with different specifications. "
-                "No new instance will be created."
-            )
-
-        found[name] = instance
-        print(f"{name}: {instance.lifecycle_state} ({instance.id})")
-
-    return found
+    print(f"{INSTANCE_NAME}: {instance.lifecycle_state} ({instance.id})")
+    return instance
 
 
 # ============================================================
@@ -306,17 +285,17 @@ def launch_instance(
 # WAIT FOR INSTANCE
 # ============================================================
 
-def wait_until_running(compute, instance_id):
-    print("\nWaiting for instance to become RUNNING...")
+def wait_for_state(compute, instance_id, target_state, timeout_seconds=INSTANCE_WAIT_SECONDS):
+    print(f"\\nWaiting for instance state {target_state}...")
     started = time.monotonic()
 
-    while time.monotonic() - started < INSTANCE_WAIT_SECONDS:
+    while time.monotonic() - started < timeout_seconds:
         instance = compute.get_instance(instance_id).data
         state = instance.lifecycle_state
         print(f"Instance state: {state}")
 
-        if state == "RUNNING":
-            print("\nInstance is RUNNING.")
+        if state == target_state:
+            print(f"\\nInstance reached {target_state}.")
             return True
 
         if state in ("TERMINATED", "TERMINATING"):
@@ -324,8 +303,23 @@ def wait_until_running(compute, instance_id):
 
         time.sleep(15)
 
-    print("Instance is not RUNNING yet.")
+    print(f"Instance did not reach {target_state} within the timeout.")
     return False
+
+
+def stop_instance_and_wait(compute, instance_id):
+    instance = compute.get_instance(instance_id).data
+    if instance.lifecycle_state == "STOPPED":
+        print("Instance is already STOPPED.")
+        return True
+
+    if instance.lifecycle_state != "RUNNING":
+        if not wait_for_state(compute, instance_id, "RUNNING"):
+            return False
+
+    print("\\nSending STOP action immediately after launch...")
+    compute.instance_action(instance_id, "STOP")
+    return wait_for_state(compute, instance_id, "STOPPED")
 
 
 # ============================================================
@@ -360,12 +354,13 @@ def is_capacity_error(error):
 
 def main():
     print("=" * 60)
-    print("OCI ALWAYS FREE A1 - TWO 1 OCPU / 6 GB INSTANCES")
+    print("OCI A1 - SEARCH ONLY FOR 2 OCPU / 12 GB")
     print("=" * 60)
     print(f"Region: {REGION}")
     print(f"Shape: {SHAPE}")
-    print(f"Each instance: {OCPUS} OCPU / {MEMORY_GB} GB RAM")
-    print(f"Boot volume per instance: {BOOT_VOLUME_GB} GB")
+    print(f"Target instance: {OCPUS} OCPU / {MEMORY_GB} GB RAM")
+    print("Availability Domain order: AD-1, AD-2, AD-3")
+    print(f"Boot volume: {BOOT_VOLUME_GB} GB")
     print(f"Run mode: {'MANUAL' if IS_MANUAL_RUN else 'SCHEDULED'}")
     print(f"Retry window: {RUN_MINUTES} minutes")
 
@@ -373,61 +368,44 @@ def main():
     ssh_public_key = env("SSH_PUBLIC_KEY", required=True)
 
     identity, compute, network = create_clients()
-    print("\nOCI authentication successful.")
+    print("\\nOCI authentication successful.")
 
     domains = get_availability_domains(identity, compartment_id)
-    existing = check_existing_instances(compute, compartment_id)
+    existing = check_existing_instance(compute, compartment_id)
 
-    # Wait for any previously accepted request before sending another.
-    for name, instance in existing.items():
-        if instance.lifecycle_state in ("PROVISIONING", "STARTING"):
-            if not wait_until_running(compute, instance.id):
-                github_output("done", "false")
-                return
-        elif instance.lifecycle_state != "RUNNING":
-            raise RuntimeError(
-                f"{name} exists in state {instance.lifecycle_state}; "
-                "manual review is required before another launch."
-            )
-
-    existing = check_existing_instances(compute, compartment_id)
-    if all(name in existing and existing[name].lifecycle_state == "RUNNING"
-           for name in INSTANCE_NAMES):
-        print("\nBoth Always Free A1 instances are RUNNING.")
-        github_output("done", "true")
-        return
+    if existing:
+        print(f"\\nTarget instance already exists: {existing.id}")
+        if existing.lifecycle_state == "STOPPED":
+            github_output("done", "true")
+            return
+        if existing.lifecycle_state == "RUNNING":
+            complete = stop_instance_and_wait(compute, existing.id)
+            github_output("done", "true" if complete else "false")
+            return
+        if existing.lifecycle_state in ("PROVISIONING", "STARTING", "STOPPING"):
+            if existing.lifecycle_state == "STOPPING":
+                complete = wait_for_state(compute, existing.id, "STOPPED")
+            else:
+                complete = stop_instance_and_wait(compute, existing.id)
+            github_output("done", "true" if complete else "false")
+            return
+        raise RuntimeError(
+            f"Target instance is in state {existing.lifecycle_state}; manual review is required."
+        )
 
     subnet_id = get_public_subnet(network, compartment_id)
     image_id = get_ubuntu_image(compute, compartment_id)
 
-    print("\nAll launch requirements are ready.")
+    print("\\nAll launch requirements are ready.")
     started = time.monotonic()
     rate_limit_streak = 0
 
     while time.monotonic() - started < RUN_MINUTES * 60:
-        existing = check_existing_instances(compute, compartment_id)
+        for domain in domains:
+            if time.monotonic() - started >= RUN_MINUTES * 60:
+                break
 
-        missing = [name for name in INSTANCE_NAMES if name not in existing]
-        if not missing:
-            if all(existing[name].lifecycle_state == "RUNNING" for name in INSTANCE_NAMES):
-                print("\nBoth Always Free A1 instances are RUNNING.")
-                github_output("done", "true")
-                return
-
-            github_output("done", "false")
-            return
-
-        # The second instance starts its AD rotation one position later,
-        # so the two requests do not always begin in the same AD.
-        display_name = missing[0]
-        slot_index = INSTANCE_NAMES.index(display_name)
-        rotation = domains[slot_index % len(domains):] + domains[:slot_index % len(domains)]
-
-        launched = False
-
-        for domain in rotation:
-            print(f"\nTrying {display_name} in {domain}...")
-
+            print(f"\\nTrying the 2/12 instance in {domain}...")
             try:
                 instance = launch_instance(
                     compute,
@@ -436,9 +414,15 @@ def main():
                     subnet_id,
                     image_id,
                     ssh_public_key,
-                    display_name,
+                    INSTANCE_NAME,
                 )
-                launched = True
+                rate_limit_streak = 0
+
+                # OCI Launch creates and starts the VM. Stop it as soon as
+                # it reaches RUNNING, then confirm STOPPED before success.
+                complete = stop_instance_and_wait(compute, instance.id)
+                github_output("done", "true" if complete else "false")
+                return
 
             except oci.exceptions.ServiceError as error:
                 if not is_capacity_error(error):
@@ -451,43 +435,23 @@ def main():
                         RATE_LIMIT_MAX_WAIT,
                     )
                     wait_time = random.uniform(ceiling * 0.8, ceiling)
-                    print("\nOracle API rate limit reached (HTTP 429).")
+                    print("\\nOracle API rate limit reached (HTTP 429).")
                 else:
                     wait_time = RETRY_INTERVAL
-                    print("\nOracle host capacity is unavailable.")
+                    print("\\nOracle capacity or service limit rejected this attempt.")
 
                 print(f"Oracle response: {error.message}")
                 print(f"Waiting {wait_time:.1f} seconds before the next AD attempt...")
                 time.sleep(wait_time)
-                continue
-
-            # A successful launch request must be tracked; never launch
-            # another instance until this one reaches RUNNING.
-            if not wait_until_running(compute, instance.id):
-                github_output("done", "false")
-                return
-
-            rate_limit_streak = 0
-            break
-
-        if launched:
-            # Re-check both slots, then proceed to the next missing instance.
-            continue
 
         remaining = RUN_MINUTES * 60 - (time.monotonic() - started)
         if remaining > 0:
             wait_time = min(RETRY_INTERVAL, remaining)
-            print(f"All ADs tried for {display_name}; retrying the rotation in {wait_time:.0f}s.")
+            print(f"All three ADs tried; restarting AD-1/AD-2/AD-3 rotation in {wait_time:.0f}s.")
             time.sleep(wait_time)
 
-    existing = check_existing_instances(compute, compartment_id)
-    complete = all(
-        name in existing and existing[name].lifecycle_state == "RUNNING"
-        for name in INSTANCE_NAMES
-    )
-
-    github_output("done", "true" if complete else "false")
-    print("\nBoth instances obtained." if complete else "\nRetry period finished; one or both instances are still missing.")
+    github_output("done", "false")
+    print("\\nRetry period finished; no 2 OCPU / 12 GB instance was obtained.")
 
 
 if __name__ == "__main__":
